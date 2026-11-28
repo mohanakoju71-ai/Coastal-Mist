@@ -701,6 +701,200 @@ app.get('/api/weather/by-coords', async (req: Request, res: Response) => {
   }
 });
 
+interface CachedRadarManifest {
+  host: string;
+  path: string;
+  time: number;
+  fetchedAt: number;
+}
+
+interface CachedRadarTile {
+  buffer: Buffer;
+  fetchedAt: number;
+}
+
+const RADAR_MANIFEST_TTL_MS = 5 * 60 * 1000;
+const RADAR_TILE_TTL_MS = 10 * 60 * 1000;
+const RADAR_TILE_CACHE_MAX = 250;
+const RADAR_MAX_NATIVE_ZOOM = 7;
+const DEFAULT_RADAR_HOST = 'https://tilecache.rainviewer.com';
+const RADAR_PATH_PATTERN = /^\/v2\/radar\/[a-zA-Z0-9_-]+$/;
+
+// 1x1 transparent PNG returned when an area has no active radar coverage tile
+const TRANSPARENT_PNG_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64'
+);
+
+let cachedRadarManifest: CachedRadarManifest | null = null;
+const radarTileCache = new Map<string, CachedRadarTile>();
+
+function isAllowedRadarHost(host: string): boolean {
+  try {
+    const parsed = new URL(host);
+    return (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'tilecache.rainviewer.com' ||
+        parsed.hostname.endsWith('.rainviewer.com'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function getLatestRadarManifest(): Promise<CachedRadarManifest> {
+  const now = Date.now();
+  if (
+    cachedRadarManifest &&
+    now - cachedRadarManifest.fetchedAt < RADAR_MANIFEST_TTL_MS
+  ) {
+    return cachedRadarManifest;
+  }
+
+  const response = await fetch(
+    'https://api.rainviewer.com/public/weather-maps.json',
+    {
+      headers: {
+        Accept: 'application/json',
+      },
+    }
+  );
+
+  if (!response.ok) {
+    throw new Error(`RainViewer manifest failed with status ${response.status}`);
+  }
+
+  const data = (await response.json()) as {
+    host?: string;
+    radar?: {
+      past?: Array<{ time?: number; path?: string }>;
+    };
+  };
+
+  const host =
+    typeof data.host === 'string' && isAllowedRadarHost(data.host)
+      ? data.host.replace(/\/+$/, '')
+      : DEFAULT_RADAR_HOST;
+  const pastFrames = Array.isArray(data.radar?.past) ? data.radar.past : [];
+  const latestFrame = pastFrames[pastFrames.length - 1];
+
+  if (
+    !latestFrame ||
+    typeof latestFrame.path !== 'string' ||
+    !RADAR_PATH_PATTERN.test(latestFrame.path) ||
+    typeof latestFrame.time !== 'number'
+  ) {
+    throw new Error('RainViewer manifest returned no valid radar frames');
+  }
+
+  cachedRadarManifest = {
+    host,
+    path: latestFrame.path,
+    time: latestFrame.time,
+    fetchedAt: now,
+  };
+
+  return cachedRadarManifest;
+}
+
+app.get('/api/radar/latest', async (_req: Request, res: Response) => {
+  try {
+    const manifest = await getLatestRadarManifest();
+    res.setHeader('Cache-Control', 'public, max-age=180');
+    res.json({
+      path: manifest.path,
+      time: manifest.time,
+      maxNativeZoom: RADAR_MAX_NATIVE_ZOOM,
+    });
+  } catch {
+    if (cachedRadarManifest) {
+      res.json({
+        path: cachedRadarManifest.path,
+        time: cachedRadarManifest.time,
+        maxNativeZoom: RADAR_MAX_NATIVE_ZOOM,
+      });
+      return;
+    }
+
+    res.status(503).json({
+      code: 'RADAR_UNAVAILABLE',
+      message: 'Live weather radar feed is temporarily unavailable.',
+    });
+  }
+});
+
+app.get('/api/radar/tile/:z/:x/:y', async (req: Request, res: Response) => {
+  const z = Number(req.params.z);
+  const x = Number(req.params.x);
+  const y = Number(req.params.y);
+  const radarPath = String(req.query.path || '').trim();
+
+  if (
+    !Number.isInteger(z) ||
+    !Number.isInteger(x) ||
+    !Number.isInteger(y) ||
+    z < 0 ||
+    z > RADAR_MAX_NATIVE_ZOOM ||
+    !RADAR_PATH_PATTERN.test(radarPath)
+  ) {
+    res.status(400).end();
+    return;
+  }
+
+  const maxCoord = 1 << z;
+  if (x < 0 || x >= maxCoord || y < 0 || y >= maxCoord) {
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.send(TRANSPARENT_PNG_1X1);
+    return;
+  }
+
+  const cacheKey = `${radarPath}:${z}:${x}:${y}`;
+  const now = Date.now();
+  const cachedTile = radarTileCache.get(cacheKey);
+  if (cachedTile && now - cachedTile.fetchedAt < RADAR_TILE_TTL_MS) {
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.send(cachedTile.buffer);
+    return;
+  }
+
+  const host = cachedRadarManifest?.host || DEFAULT_RADAR_HOST;
+  const tileUrl = `${host}${radarPath}/256/${z}/${x}/${y}/2/1_1.png`;
+
+  try {
+    const upstream = await fetch(tileUrl);
+    if (upstream.status === 404 || upstream.status === 204) {
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=180');
+      res.send(TRANSPARENT_PNG_1X1);
+      return;
+    }
+
+    if (!upstream.ok) {
+      res.status(502).end();
+      return;
+    }
+
+    const arrayBuffer = await upstream.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+
+    if (radarTileCache.size >= RADAR_TILE_CACHE_MAX) {
+      const oldestKey = radarTileCache.keys().next().value;
+      if (oldestKey) {
+        radarTileCache.delete(oldestKey);
+      }
+    }
+    radarTileCache.set(cacheKey, { buffer, fetchedAt: now });
+
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.send(buffer);
+  } catch {
+    res.status(502).end();
+  }
+});
+
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

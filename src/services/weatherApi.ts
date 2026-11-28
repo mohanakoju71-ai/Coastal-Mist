@@ -145,3 +145,42 @@ export async function fetchLiveWeatherByCoords(
     );
   }
 }
+
+export interface RadarFrame {
+  path: string;
+  time: number;
+  maxNativeZoom: number;
+}
+
+export async function fetchLatestRadarFrame(
+  signal?: AbortSignal
+): Promise<RadarFrame> {
+  const response = await fetch('/api/radar/latest', { signal });
+  if (!response.ok) {
+    let message = 'Radar feed temporarily unavailable.';
+    try {
+      const data = (await response.json()) as { message?: string };
+      if (typeof data.message === 'string' && data.message.trim()) {
+        message = data.message;
+      }
+    } catch {
+      // Ignore non-JSON error body
+    }
+    throw new Error(message);
+  }
+
+  const payload = (await response.json()) as Partial<RadarFrame>;
+  if (
+    typeof payload.path !== 'string' ||
+    typeof payload.time !== 'number' ||
+    typeof payload.maxNativeZoom !== 'number'
+  ) {
+    throw new Error('Received an incomplete radar frame response.');
+  }
+
+  return {
+    path: payload.path,
+    time: payload.time,
+    maxNativeZoom: payload.maxNativeZoom,
+  };
+}
