@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { CloudSun, Wind } from 'lucide-react';
 import {
   DEFAULT_CITY_ID,
   SAMPLE_CITIES,
@@ -12,17 +13,27 @@ import {
 } from './data/sampleWeather';
 import {
   WeatherApiError,
+  fetchAirQuality,
+  fetchApproximateLocation,
   fetchLiveWeatherByCity,
   fetchLiveWeatherByCoords,
   fetchMapsConfig,
+  type AirQualityData,
 } from './services/weatherApi';
 import { WeatherAlertBanner } from './components/WeatherAlertBanner';
 import { SearchBar, type AppErrorState } from './components/SearchBar';
 import { CurrentWeatherCard } from './components/CurrentWeatherCard';
 import { HourlyForecastRow } from './components/HourlyForecastRow';
 import { ForecastRow } from './components/ForecastRow';
+import { AirQualitySection } from './components/AirQualitySection';
+import {
+  AirQualitySummaryCard,
+  type AqiLoadStatus,
+} from './components/AirQualitySummaryCard';
 import { WeatherLocationMap } from './components/WeatherLocationMap';
 import { WeatherSkeleton } from './components/WeatherSkeleton';
+
+type AppView = 'weather' | 'air-quality';
 
 const SEARCH_HISTORY_KEY = 'coastal-mist-search-history-v1';
 const MAX_HISTORY_ITEMS = 8;
@@ -67,6 +78,7 @@ export default function App() {
     SAMPLE_CITIES.find((entry) => entry.id === DEFAULT_CITY_ID) ??
     SAMPLE_CITIES[0];
 
+  const [activeView, setActiveView] = useState<AppView>('weather');
   const [activeCity, setActiveCity] = useState<CityWeather>(defaultCity);
   const [pendingCityName, setPendingCityName] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -75,14 +87,23 @@ export default function App() {
   const [unit, setUnit] = useState<TemperatureUnit>('C');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [errorState, setErrorState] = useState<AppErrorState | null>(null);
+  const [locationNotice, setLocationNotice] = useState<string | null>(null);
   const [dismissedAlertId, setDismissedAlertId] = useState<string | null>(null);
   const [mapsApiKey, setMapsApiKey] = useState<string>('');
   const [quotaExceeded, setQuotaExceeded] = useState<boolean>(false);
   const [searchHistory, setSearchHistory] =
     useState<SearchHistoryEntry[]>(loadStoredHistory);
+  const [airQualityData, setAirQualityData] = useState<AirQualityData | null>(
+    null
+  );
+  const [airQualityStatus, setAirQualityStatus] =
+    useState<AqiLoadStatus>('loading');
+  const [airQualityError, setAirQualityError] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const geoFallbackAbortRef = useRef<AbortController | null>(null);
+  const airQualityAbortRef = useRef<AbortController | null>(null);
   const retryActionRef = useRef<(() => void) | null>(null);
   const fallbackCityRef = useRef<CityWeather | null>(null);
 
@@ -132,7 +153,61 @@ export default function App() {
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      geoFallbackAbortRef.current?.abort();
+      airQualityAbortRef.current?.abort();
     };
+  }, []);
+
+  const loadAirQuality = useCallback(async () => {
+    airQualityAbortRef.current?.abort();
+    const controller = new AbortController();
+    airQualityAbortRef.current = controller;
+
+    setAirQualityData(null);
+    setAirQualityStatus('loading');
+    setAirQualityError(null);
+
+    try {
+      const nextData = await fetchAirQuality(
+        activeCity.coordinates.lat,
+        activeCity.coordinates.lng,
+        controller.signal
+      );
+      if (!controller.signal.aborted) {
+        setAirQualityData(nextData);
+        setAirQualityStatus('ready');
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      if (!controller.signal.aborted) {
+        setAirQualityStatus('error');
+        setAirQualityError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Air quality data is temporarily unavailable.'
+        );
+      }
+    }
+  }, [activeCity.coordinates.lat, activeCity.coordinates.lng]);
+
+  useEffect(() => {
+    void loadAirQuality();
+    return () => {
+      airQualityAbortRef.current?.abort();
+    };
+  }, [loadAirQuality]);
+
+  const handleSwitchView = useCallback((nextView: AppView) => {
+    setActiveView(nextView);
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    window.scrollTo({
+      top: 0,
+      behavior: prefersReducedMotion ? 'auto' : 'smooth',
+    });
   }, []);
 
   const recordSearchHistory = useCallback((cityWeather: CityWeather) => {
@@ -174,6 +249,7 @@ export default function App() {
         fallbackSample?: CityWeather | null;
         retryFn?: () => void;
         clearSearch?: boolean;
+        locationNotice?: (resolvedCity: string) => string;
       }
     ) => {
       abortRef.current?.abort();
@@ -181,6 +257,7 @@ export default function App() {
       abortRef.current = controller;
 
       setErrorState(null);
+      setLocationNotice(null);
       setDismissedAlertId(null);
       setPendingCityName(label);
       setIsLoading(true);
@@ -205,6 +282,10 @@ export default function App() {
         setSelectedDayIndex(0);
         setPendingCityName(null);
         setIsLoading(false);
+
+        if (options?.locationNotice) {
+          setLocationNotice(options.locationNotice(result.city));
+        }
 
         if (options?.clearSearch) {
           setSearchQuery('');
@@ -301,7 +382,11 @@ export default function App() {
       lat: number,
       lng: number,
       label = 'Selected Location',
-      options?: { addToHistory?: boolean; fallbackSample?: CityWeather | null }
+      options?: {
+        addToHistory?: boolean;
+        fallbackSample?: CityWeather | null;
+        locationNotice?: (resolvedCity: string) => string;
+      }
     ) => {
       void runLiveRequest(
         label,
@@ -311,6 +396,7 @@ export default function App() {
           fallbackSample: options?.fallbackSample ?? null,
           retryFn: () => loadCityByCoords(lat, lng, label, options),
           clearSearch: true,
+          locationNotice: options?.locationNotice,
         }
       );
     },
@@ -360,19 +446,51 @@ export default function App() {
     saveStoredHistory([]);
   }
 
-  function handleLocateMe() {
-    setErrorState(null);
+  async function fallbackToApproximateLocation(reason: string) {
+    geoFallbackAbortRef.current?.abort();
+    const controller = new AbortController();
+    geoFallbackAbortRef.current = controller;
 
-    if (!('geolocation' in navigator)) {
+    try {
+      const approx = await fetchApproximateLocation(controller.signal);
+      if (controller.signal.aborted) {
+        return;
+      }
+      setIsLocating(false);
+      loadCityByCoords(approx.lat, approx.lng, approx.city, {
+        addToHistory: true,
+        fallbackSample: defaultCity,
+        locationNotice: (resolvedCity) =>
+          `Showing approximate weather near ${resolvedCity} using your network location (${reason}).`,
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      setIsLocating(false);
+      const fallbackMessage =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not determine your location. Please search for a city manually.';
       setErrorState({
         type: 'geolocation',
-        message:
-          'Automatic location detection is not supported by this browser. Try searching for a city instead.',
+        message: fallbackMessage,
+        canRetry: true,
       });
+      retryActionRef.current = handleLocateMe;
+    }
+  }
+
+  function handleLocateMe() {
+    setErrorState(null);
+    setLocationNotice(null);
+    setIsLocating(true);
+
+    if (!('geolocation' in navigator)) {
+      void fallbackToApproximateLocation('browser GPS is not supported');
       return;
     }
 
-    setIsLocating(true);
     navigator.geolocation.getCurrentPosition(
       (position) => {
         setIsLocating(false);
@@ -383,30 +501,21 @@ export default function App() {
         });
       },
       (geoError) => {
-        setIsLocating(false);
-        let message =
-          'Could not determine your location. Please search for a city manually.';
-        if (geoError.code === geoError.PERMISSION_DENIED) {
-          message =
-            'Location permission was denied. Enable browser location access or enter your city above.';
-        } else if (geoError.code === geoError.POSITION_UNAVAILABLE) {
-          message =
-            'Your device location is currently unavailable. Try searching for a city instead.';
+        const lowerMsg = (geoError.message || '').toLowerCase();
+        let reason = 'browser GPS was unavailable';
+        if (lowerMsg.includes('permissions policy')) {
+          reason = 'exact GPS was blocked by the embedded preview frame';
+        } else if (geoError.code === geoError.PERMISSION_DENIED) {
+          reason = 'exact browser GPS access was unavailable';
         } else if (geoError.code === geoError.TIMEOUT) {
-          message =
-            'Location lookup timed out. Please try again or enter a city name.';
+          reason = 'browser GPS lookup timed out';
         }
 
-        setErrorState({
-          type: 'geolocation',
-          message,
-          canRetry: geoError.code !== geoError.PERMISSION_DENIED,
-        });
-        retryActionRef.current = handleLocateMe;
+        void fallbackToApproximateLocation(reason);
       },
       {
         enableHighAccuracy: false,
-        timeout: 10000,
+        timeout: 8000,
         maximumAge: 300000,
       }
     );
@@ -418,6 +527,7 @@ export default function App() {
     setSelectedDayIndex(0);
     setDismissedAlertId(null);
     setErrorState(null);
+    setLocationNotice(null);
     recordSearchHistory(sample);
   }
 
@@ -458,43 +568,93 @@ export default function App() {
 
       <header className="app-header">
         <div className="weather-container app-header-inner">
-          <span className="brand-wordmark">Coastal Mist</span>
-
-          <div
-            className="unit-toggle"
-            role="group"
-            aria-label="Temperature unit"
+          <button
+            type="button"
+            className="brand-wordmark brand-wordmark-btn"
+            onClick={() => handleSwitchView('weather')}
+            aria-label="Coastal Mist Weather home"
           >
+            Coastal Mist
+          </button>
+
+          <div className="app-header-actions">
             <button
               type="button"
-              onClick={() => setUnit('C')}
-              aria-pressed={unit === 'C'}
-              className={
-                unit === 'C'
-                  ? 'unit-toggle-btn unit-toggle-btn--active'
-                  : 'unit-toggle-btn'
+              onClick={() =>
+                handleSwitchView(
+                  activeView === 'air-quality' ? 'weather' : 'air-quality'
+                )
+              }
+              className="header-aqi-btn"
+              aria-label={
+                activeView === 'air-quality'
+                  ? 'Switch to Weather dashboard'
+                  : 'Open Air Quality section'
+              }
+              title={
+                activeView === 'air-quality'
+                  ? 'Switch to Weather dashboard'
+                  : 'Open Air Quality, 24-Hour AQI Forecast & Live Map'
               }
             >
-              °C
+              {activeView === 'air-quality' ? (
+                <>
+                  <CloudSun size={15} aria-hidden="true" />
+                  <span>WEATHER</span>
+                </>
+              ) : (
+                <>
+                  <Wind size={15} aria-hidden="true" />
+                  <span>AIR QUALITY</span>
+                </>
+              )}
             </button>
+
             <button
               type="button"
-              onClick={() => setUnit('F')}
-              aria-pressed={unit === 'F'}
+              role="switch"
+              aria-checked={unit === 'F'}
+              aria-label={
+                unit === 'C'
+                  ? 'Switch temperature unit to Fahrenheit'
+                  : 'Switch temperature unit to Celsius'
+              }
+              title={
+                unit === 'C'
+                  ? 'Click anywhere to switch to Fahrenheit (°F)'
+                  : 'Click anywhere to switch to Celsius (°C)'
+              }
+              onClick={() => setUnit((previous) => (previous === 'C' ? 'F' : 'C'))}
               className={
-                unit === 'F'
-                  ? 'unit-toggle-btn unit-toggle-btn--active'
-                  : 'unit-toggle-btn'
+                unit === 'F' ? 'unit-toggle unit-toggle--f' : 'unit-toggle'
               }
             >
-              °F
+              <span className="unit-toggle-thumb" aria-hidden="true" />
+              <span
+                className={
+                  unit === 'C'
+                    ? 'unit-toggle-option unit-toggle-option--active'
+                    : 'unit-toggle-option'
+                }
+              >
+                °C
+              </span>
+              <span
+                className={
+                  unit === 'F'
+                    ? 'unit-toggle-option unit-toggle-option--active'
+                    : 'unit-toggle-option'
+                }
+              >
+                °F
+              </span>
             </button>
           </div>
         </div>
       </header>
 
       <main className="weather-container weather-main">
-        {showAlertBanner && activeAlert && (
+        {activeView === 'weather' && showAlertBanner && activeAlert && (
           <WeatherAlertBanner
             key={activeAlert.id}
             alert={activeAlert}
@@ -525,12 +685,25 @@ export default function App() {
           onRemoveHistoryItem={handleRemoveHistoryItem}
           onClearHistory={handleClearHistory}
           errorState={errorState}
+          locationNotice={locationNotice}
           onRetryError={() => retryActionRef.current?.()}
           onFallbackToSample={handleFallbackToSample}
           onDismissError={() => setErrorState(null)}
+          onDismissLocationNotice={() => setLocationNotice(null)}
         />
 
-        {isLoading ? (
+        {activeView === 'air-quality' ? (
+          <AirQualitySection
+            city={pendingCityName ?? activeCity.city}
+            region={isLoading ? '' : activeCity.region}
+            country={isLoading ? '' : activeCity.country}
+            coordinates={activeCity.coordinates}
+            data={isLoading ? null : airQualityData}
+            status={isLoading ? 'loading' : airQualityStatus}
+            errorMessage={isLoading ? null : airQualityError}
+            onRetry={() => void loadAirQuality()}
+          />
+        ) : isLoading ? (
           <WeatherSkeleton cityName={pendingCityName ?? undefined} />
         ) : (
           <>
@@ -557,6 +730,15 @@ export default function App() {
               selectedDayIndex={selectedDayIndex}
               unit={unit}
               onSelectDay={setSelectedDayIndex}
+            />
+
+            <AirQualitySummaryCard
+              city={activeCity.city}
+              data={airQualityData}
+              status={airQualityStatus}
+              errorMessage={airQualityError}
+              onRetry={() => void loadAirQuality()}
+              onOpenAirQuality={() => handleSwitchView('air-quality')}
             />
 
             <WeatherLocationMap
@@ -587,7 +769,8 @@ export default function App() {
               className="app-footer-link"
             >
               Terms of Service
-            </a>
+            </a>{' '}
+            · Air quality via Open-Meteo &amp; WAQI
           </span>
           <span>Coastal Mist Weather</span>
         </div>

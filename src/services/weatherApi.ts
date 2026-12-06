@@ -184,3 +184,149 @@ export async function fetchLatestRadarFrame(
     maxNativeZoom: payload.maxNativeZoom,
   };
 }
+
+export interface AirQualityAttribution {
+  name: string;
+  url?: string;
+}
+
+export interface AirQualityStation {
+  name: string;
+  url?: string;
+  dominantPollutant?: string;
+  attributions: AirQualityAttribution[];
+}
+
+export interface AirQualityPollutants {
+  pm25: number | null;
+  pm10: number | null;
+  o3: number | null;
+  no2: number | null;
+  so2: number | null;
+  co: number | null;
+  uvIndex: number | null;
+}
+
+export interface HourlyAqiPoint {
+  id: string;
+  timeLabel: string;
+  isCurrentHour: boolean;
+  aqi: number;
+}
+
+export interface AirQualityData {
+  aqi: number;
+  europeanAqi: number | null;
+  source: 'waqi+open-meteo' | 'open-meteo';
+  updatedAt: string | null;
+  station: AirQualityStation | null;
+  pollutants: AirQualityPollutants;
+  hourly: HourlyAqiPoint[];
+}
+
+export async function fetchAirQuality(
+  lat: number,
+  lng: number,
+  signal?: AbortSignal
+): Promise<AirQualityData> {
+  const params = new URLSearchParams({
+    lat: String(lat),
+    lng: String(lng),
+  });
+
+  let response: Response;
+  try {
+    response = await fetch(`/api/air-quality?${params.toString()}`, {
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new Error(
+      'Could not reach the air quality service. Check your internet connection and retry.'
+    );
+  }
+
+  if (!response.ok) {
+    let message = 'Air quality data is temporarily unavailable.';
+    try {
+      const data = (await response.json()) as { message?: string };
+      if (typeof data.message === 'string' && data.message.trim()) {
+        message = data.message;
+      }
+    } catch {
+      // Ignore non-JSON body
+    }
+    throw new Error(message);
+  }
+
+  const payload = (await response.json()) as Partial<AirQualityData>;
+  if (typeof payload.aqi !== 'number' || !payload.pollutants) {
+    throw new Error('Received an incomplete air quality response.');
+  }
+
+  return payload as AirQualityData;
+}
+
+export interface ApproximateLocation {
+  lat: number;
+  lng: number;
+  city: string;
+  region: string;
+  country: string;
+  source: 'ip';
+}
+
+export async function fetchApproximateLocation(
+  signal?: AbortSignal
+): Promise<ApproximateLocation> {
+  let response: Response;
+  try {
+    response = await fetch('/api/geolocate-ip', { signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new Error(
+      'Could not reach the location service. Check your internet connection or enter your city above.'
+    );
+  }
+
+  if (!response.ok) {
+    let message =
+      'Could not estimate your location automatically. Please search for your city above.';
+    try {
+      const data = (await response.json()) as { message?: string };
+      if (typeof data.message === 'string' && data.message.trim()) {
+        message = data.message;
+      }
+    } catch {
+      // Ignore non-JSON body
+    }
+    throw new Error(message);
+  }
+
+  const payload = (await response.json()) as Partial<ApproximateLocation>;
+  if (
+    typeof payload.lat !== 'number' ||
+    typeof payload.lng !== 'number' ||
+    !Number.isFinite(payload.lat) ||
+    !Number.isFinite(payload.lng)
+  ) {
+    throw new Error('Received an invalid approximate location response.');
+  }
+
+  return {
+    lat: payload.lat,
+    lng: payload.lng,
+    city:
+      typeof payload.city === 'string' && payload.city.trim()
+        ? payload.city.trim()
+        : 'Your Area',
+    region: typeof payload.region === 'string' ? payload.region : '',
+    country: typeof payload.country === 'string' ? payload.country : '',
+    source: 'ip',
+  };
+}
+

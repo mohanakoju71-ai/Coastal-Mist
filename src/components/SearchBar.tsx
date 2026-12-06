@@ -2,6 +2,7 @@ import type { FormEvent, RefObject } from 'react';
 import {
   AlertCircle,
   Clock,
+  Info,
   LocateFixed,
   RefreshCw,
   Search,
@@ -45,9 +46,11 @@ interface SearchBarProps {
   onRemoveHistoryItem: (id: string) => void;
   onClearHistory: () => void;
   errorState: AppErrorState | null;
+  locationNotice: string | null;
   onRetryError: () => void;
   onFallbackToSample: () => void;
   onDismissError: () => void;
+  onDismissLocationNotice: () => void;
 }
 
 export function SearchBar({
@@ -68,10 +71,13 @@ export function SearchBar({
   onRemoveHistoryItem,
   onClearHistory,
   errorState,
+  locationNotice,
   onRetryError,
   onFallbackToSample,
   onDismissError,
+  onDismissLocationNotice,
 }: SearchBarProps) {
+  const isBusy = isLoading || isLocating;
   return (
     <section className="search-section" aria-label="City weather search">
       <form
@@ -116,7 +122,7 @@ export function SearchBar({
           <button
             type="submit"
             className="search-button"
-            disabled={isLoading && !isLocating}
+            disabled={isBusy}
           >
             Search
           </button>
@@ -125,7 +131,7 @@ export function SearchBar({
             type="button"
             className="locate-button"
             onClick={onLocateMe}
-            disabled={isLocating}
+            disabled={isBusy}
             aria-label="Use my current location"
           >
             <LocateFixed size={17} aria-hidden="true" />
@@ -255,6 +261,33 @@ export function SearchBar({
               type="button"
               className="search-feedback-dismiss"
               onClick={onDismissError}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!errorState && locationNotice && (
+        <div
+          className="search-feedback search-feedback--info"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="search-feedback-copy">
+            <Info
+              size={18}
+              className="search-feedback-icon search-feedback-icon--info"
+              aria-hidden="true"
+            />
+            <span>{locationNotice}</span>
+          </div>
+
+          <div className="search-feedback-actions">
+            <button
+              type="button"
+              className="search-feedback-dismiss"
+              onClick={onDismissLocationNotice}
             >
               Dismiss
             </button>

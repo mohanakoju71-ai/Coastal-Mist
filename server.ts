@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import type { Request, Response } from 'express';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -893,6 +894,589 @@ app.get('/api/radar/tile/:z/:x/:y', async (req: Request, res: Response) => {
   } catch {
     res.status(502).end();
   }
+});
+
+interface AirQualityAttribution {
+  name: string;
+  url?: string;
+}
+
+interface AirQualityResponsePayload {
+  aqi: number;
+  europeanAqi: number | null;
+  source: 'waqi+open-meteo' | 'open-meteo';
+  updatedAt: string | null;
+  station: {
+    name: string;
+    url?: string;
+    dominantPollutant?: string;
+    attributions: AirQualityAttribution[];
+  } | null;
+  pollutants: {
+    pm25: number | null;
+    pm10: number | null;
+    o3: number | null;
+    no2: number | null;
+    so2: number | null;
+    co: number | null;
+    uvIndex: number | null;
+  };
+  hourly: Array<{
+    id: string;
+    timeLabel: string;
+    isCurrentHour: boolean;
+    aqi: number;
+  }>;
+}
+
+interface CachedAirQualityEntry {
+  payload: AirQualityResponsePayload;
+  fetchedAt: number;
+}
+
+const AQI_CACHE_TTL_MS = 5 * 60 * 1000;
+const AQI_CACHE_MAX = 100;
+const airQualityCache = new Map<string, CachedAirQualityEntry>();
+
+function getWaqiToken(): string {
+  const token = (process.env.WAQI_API_TOKEN || '').trim();
+  if (!token || token === 'MY_WAQI_API_TOKEN') {
+    return '';
+  }
+  return token;
+}
+
+function toFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  return null;
+}
+
+function roundOneDecimal(value: number | null): number | null {
+  if (value === null) {
+    return null;
+  }
+  return Math.round(value * 10) / 10;
+}
+
+function formatIsoHourLabel(isoLocalTime: string): string {
+  const match = isoLocalTime.match(/T(\d{2}):/);
+  if (!match) {
+    return isoLocalTime;
+  }
+  const hour24 = Number(match[1]);
+  if (!Number.isFinite(hour24)) {
+    return isoLocalTime;
+  }
+  return formatHourLabel(hour24);
+}
+
+function formatReadableTimestamp(raw: string | undefined): string | null {
+  if (!raw || typeof raw !== 'string') {
+    return null;
+  }
+  const match = raw.match(/(\d{2}:\d{2})/);
+  return match ? match[1] : null;
+}
+
+async function fetchOpenMeteoAirQuality(lat: number, lng: number) {
+  const url = new URL('https://air-quality-api.open-meteo.com/v1/air-quality');
+  url.searchParams.set('latitude', String(lat));
+  url.searchParams.set('longitude', String(lng));
+  url.searchParams.set('timezone', 'auto');
+  url.searchParams.set('forecast_days', '2');
+  url.searchParams.set(
+    'current',
+    'us_aqi,european_aqi,pm2_5,pm10,ozone,nitrogen_dioxide,sulphur_dioxide,carbon_monoxide,uv_index'
+  );
+  url.searchParams.set('hourly', 'us_aqi,pm2_5,pm10');
+
+  const response = await fetch(url.toString(), {
+    headers: { Accept: 'application/json' },
+  });
+
+  if (!response.ok) {
+    throw new Error(`Open-Meteo AQI failed with status ${response.status}`);
+  }
+
+  return (await response.json()) as {
+    current?: {
+      time?: string;
+      us_aqi?: number;
+      european_aqi?: number;
+      pm2_5?: number;
+      pm10?: number;
+      ozone?: number;
+      nitrogen_dioxide?: number;
+      sulphur_dioxide?: number;
+      carbon_monoxide?: number;
+      uv_index?: number;
+    };
+    hourly?: {
+      time?: string[];
+      us_aqi?: Array<number | null>;
+    };
+  };
+}
+
+async function fetchWaqiStationByCoords(
+  lat: number,
+  lng: number,
+  token: string
+) {
+  const url = `https://api.waqi.info/feed/geo:${lat.toFixed(4)};${lng.toFixed(4)}/?token=${encodeURIComponent(token)}`;
+  const response = await fetch(url, {
+    headers: { Accept: 'application/json' },
+  });
+
+  if (!response.ok) {
+    throw new Error(`WAQI feed failed with status ${response.status}`);
+  }
+
+  const body = (await response.json()) as {
+    status?: string;
+    data?: {
+      aqi?: number | string;
+      dominentpol?: string;
+      city?: {
+        name?: string;
+        url?: string;
+      };
+      time?: {
+        s?: string;
+      };
+      iaqi?: Record<string, { v?: number }>;
+      attributions?: Array<{ name?: string; url?: string }>;
+    };
+  };
+
+  if (body?.status !== 'ok' || !body.data) {
+    return null;
+  }
+
+  const numericAqi =
+    typeof body.data.aqi === 'number'
+      ? body.data.aqi
+      : typeof body.data.aqi === 'string' && /^\d+$/.test(body.data.aqi)
+        ? Number(body.data.aqi)
+        : null;
+
+  if (numericAqi === null || !Number.isFinite(numericAqi)) {
+    return null;
+  }
+
+  const attributions: AirQualityAttribution[] = Array.isArray(
+    body.data.attributions
+  )
+    ? body.data.attributions
+        .filter((item): item is { name: string; url?: string } =>
+          Boolean(item && typeof item.name === 'string' && item.name.trim())
+        )
+        .map((item) => ({
+          name: item.name.trim(),
+          url:
+            typeof item.url === 'string' && /^https?:\/\//i.test(item.url)
+              ? item.url
+              : undefined,
+        }))
+        .slice(0, 3)
+    : [];
+
+  return {
+    aqi: Math.round(numericAqi),
+    dominantPollutant:
+      typeof body.data.dominentpol === 'string' && body.data.dominentpol.trim()
+        ? body.data.dominentpol.trim()
+        : undefined,
+    stationName:
+      typeof body.data.city?.name === 'string' && body.data.city.name.trim()
+        ? body.data.city.name.trim()
+        : 'Nearest WAQI Station',
+    stationUrl:
+      typeof body.data.city?.url === 'string' &&
+      /^https?:\/\//i.test(body.data.city.url)
+        ? body.data.city.url
+        : undefined,
+    updatedAt: formatReadableTimestamp(body.data.time?.s),
+    iaqi: body.data.iaqi || {},
+    attributions,
+  };
+}
+
+app.get('/api/air-quality', async (req: Request, res: Response) => {
+  const lat = Number(req.query.lat);
+  const lng = Number(req.query.lng);
+
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    res.status(400).json({
+      code: 'INVALID_COORDS',
+      message: 'Valid latitude and longitude coordinates are required.',
+    });
+    return;
+  }
+
+  const waqiToken = getWaqiToken();
+  const cacheKey = `${lat.toFixed(2)},${lng.toFixed(2)}:${waqiToken ? 'waqi' : 'om'}`;
+  const now = Date.now();
+  const cached = airQualityCache.get(cacheKey);
+  if (cached && now - cached.fetchedAt < AQI_CACHE_TTL_MS) {
+    res.setHeader('Cache-Control', 'public, max-age=180');
+    res.json(cached.payload);
+    return;
+  }
+
+  const [openMeteoResult, waqiResult] = await Promise.allSettled([
+    fetchOpenMeteoAirQuality(lat, lng),
+    waqiToken ? fetchWaqiStationByCoords(lat, lng, waqiToken) : Promise.resolve(null),
+  ]);
+
+  const omData =
+    openMeteoResult.status === 'fulfilled' ? openMeteoResult.value : null;
+  const waqiData =
+    waqiResult.status === 'fulfilled' ? waqiResult.value : null;
+
+  if (!omData && !waqiData) {
+    res.status(503).json({
+      code: 'AQI_UNAVAILABLE',
+      message:
+        'Air quality data is temporarily unavailable. Please try again in a moment.',
+    });
+    return;
+  }
+
+  const current = omData?.current;
+  const hourlyTimes = Array.isArray(omData?.hourly?.time)
+    ? omData.hourly.time
+    : [];
+  const hourlyUsAqi = Array.isArray(omData?.hourly?.us_aqi)
+    ? omData.hourly.us_aqi
+    : [];
+
+  let startIndex = 0;
+  if (current?.time && hourlyTimes.length > 0) {
+    const currentPrefix = current.time.slice(0, 13);
+    const matchedIndex = hourlyTimes.findIndex((entry) =>
+      entry.startsWith(currentPrefix)
+    );
+    if (matchedIndex >= 0) {
+      startIndex = matchedIndex;
+    }
+  }
+
+  const hourly: AirQualityResponsePayload['hourly'] = [];
+  for (
+    let i = startIndex;
+    i < hourlyTimes.length && hourly.length < 24;
+    i += 1
+  ) {
+    const rawVal = toFiniteNumber(hourlyUsAqi[i]);
+    if (rawVal === null) {
+      continue;
+    }
+    const isFirst = hourly.length === 0;
+    hourly.push({
+      id: `aqi-hr-${i}-${hourlyTimes[i]}`,
+      timeLabel: isFirst ? 'Now' : formatIsoHourLabel(hourlyTimes[i]),
+      isCurrentHour: isFirst,
+      aqi: Math.round(rawVal),
+    });
+  }
+
+  const openMeteoCurrentAqi = toFiniteNumber(current?.us_aqi);
+  const headlineAqi =
+    waqiData?.aqi ??
+    (openMeteoCurrentAqi !== null
+      ? Math.round(openMeteoCurrentAqi)
+      : hourly[0]?.aqi ?? 0);
+
+  const payload: AirQualityResponsePayload = {
+    aqi: Math.max(0, headlineAqi),
+    europeanAqi:
+      toFiniteNumber(current?.european_aqi) !== null
+        ? Math.round(current!.european_aqi!)
+        : null,
+    source: waqiData ? 'waqi+open-meteo' : 'open-meteo',
+    updatedAt:
+      waqiData?.updatedAt ?? formatReadableTimestamp(current?.time),
+    station: waqiData
+      ? {
+          name: waqiData.stationName,
+          url: waqiData.stationUrl,
+          dominantPollutant: waqiData.dominantPollutant,
+          attributions: waqiData.attributions,
+        }
+      : null,
+    pollutants: {
+      pm25: roundOneDecimal(
+        toFiniteNumber(current?.pm2_5) ??
+          toFiniteNumber(waqiData?.iaqi?.pm25?.v)
+      ),
+      pm10: roundOneDecimal(
+        toFiniteNumber(current?.pm10) ??
+          toFiniteNumber(waqiData?.iaqi?.pm10?.v)
+      ),
+      o3: roundOneDecimal(
+        toFiniteNumber(current?.ozone) ??
+          toFiniteNumber(waqiData?.iaqi?.o3?.v)
+      ),
+      no2: roundOneDecimal(
+        toFiniteNumber(current?.nitrogen_dioxide) ??
+          toFiniteNumber(waqiData?.iaqi?.no2?.v)
+      ),
+      so2: roundOneDecimal(
+        toFiniteNumber(current?.sulphur_dioxide) ??
+          toFiniteNumber(waqiData?.iaqi?.so2?.v)
+      ),
+      co: roundOneDecimal(
+        toFiniteNumber(current?.carbon_monoxide) ??
+          toFiniteNumber(waqiData?.iaqi?.co?.v)
+      ),
+      uvIndex: roundOneDecimal(toFiniteNumber(current?.uv_index)),
+    },
+    hourly,
+  };
+
+  if (airQualityCache.size >= AQI_CACHE_MAX) {
+    const oldestKey = airQualityCache.keys().next().value;
+    if (oldestKey) {
+      airQualityCache.delete(oldestKey);
+    }
+  }
+  airQualityCache.set(cacheKey, { payload, fetchedAt: now });
+
+  res.setHeader('Cache-Control', 'public, max-age=180');
+  res.json(payload);
+});
+
+interface ApproximateLocationPayload {
+  lat: number;
+  lng: number;
+  city: string;
+  region: string;
+  country: string;
+  source: 'ip';
+}
+
+interface CachedIpGeoEntry {
+  payload: ApproximateLocationPayload;
+  fetchedAt: number;
+}
+
+const IP_GEO_CACHE_TTL_MS = 5 * 60 * 1000;
+const IP_GEO_CACHE_MAX = 100;
+const ipGeoCache = new Map<string, CachedIpGeoEntry>();
+
+function isPublicRoutableIp(rawIp: string): boolean {
+  const ipVersion = isIP(rawIp);
+  if (ipVersion === 0) {
+    return false;
+  }
+
+  if (ipVersion === 4) {
+    const octets = rawIp.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((part) => Number.isNaN(part))) {
+      return false;
+    }
+    const [a, b] = octets;
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      a >= 224
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  const lower = rawIp.toLowerCase();
+  if (
+    lower === '::' ||
+    lower === '::1' ||
+    lower.startsWith('fc') ||
+    lower.startsWith('fd') ||
+    lower.startsWith('fe8') ||
+    lower.startsWith('fe9') ||
+    lower.startsWith('fea') ||
+    lower.startsWith('feb') ||
+    lower.startsWith('ff')
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function extractClientPublicIp(req: Request): string | null {
+  const candidates: string[] = [];
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string') {
+    for (const part of forwarded.split(',')) {
+      candidates.push(part.trim());
+    }
+  } else if (Array.isArray(forwarded)) {
+    for (const entry of forwarded) {
+      for (const part of entry.split(',')) {
+        candidates.push(part.trim());
+      }
+    }
+  }
+
+  if (typeof req.socket?.remoteAddress === 'string') {
+    candidates.push(req.socket.remoteAddress.trim());
+  }
+
+  for (const raw of candidates) {
+    if (!raw) {
+      continue;
+    }
+    const cleaned = raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+    if (isPublicRoutableIp(cleaned)) {
+      return cleaned;
+    }
+  }
+
+  return null;
+}
+
+async function fetchIpLocationFromIpWhoIs(
+  clientIp: string | null
+): Promise<ApproximateLocationPayload | null> {
+  const url = clientIp
+    ? `https://ipwho.is/${encodeURIComponent(clientIp)}`
+    : 'https://ipwho.is/';
+  const response = await fetch(url, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) {
+    return null;
+  }
+  const data = (await response.json()) as {
+    success?: boolean;
+    latitude?: number;
+    longitude?: number;
+    city?: string;
+    region?: string;
+    country?: string;
+  };
+  if (
+    data.success === false ||
+    typeof data.latitude !== 'number' ||
+    typeof data.longitude !== 'number' ||
+    !Number.isFinite(data.latitude) ||
+    !Number.isFinite(data.longitude)
+  ) {
+    return null;
+  }
+  return {
+    lat: data.latitude,
+    lng: data.longitude,
+    city:
+      typeof data.city === 'string' && data.city.trim()
+        ? data.city.trim()
+        : 'Your Area',
+    region: typeof data.region === 'string' ? data.region.trim() : '',
+    country: typeof data.country === 'string' ? data.country.trim() : '',
+    source: 'ip',
+  };
+}
+
+async function fetchIpLocationFromGeoJs(
+  clientIp: string | null
+): Promise<ApproximateLocationPayload | null> {
+  const url = clientIp
+    ? `https://get.geojs.io/v1/ip/geo/${encodeURIComponent(clientIp)}.json`
+    : 'https://get.geojs.io/v1/ip/geo.json';
+  const response = await fetch(url, {
+    headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) {
+    return null;
+  }
+  const data = (await response.json()) as {
+    latitude?: string | number;
+    longitude?: string | number;
+    city?: string;
+    region?: string;
+    country?: string;
+  };
+  const lat = Number(data.latitude);
+  const lng = Number(data.longitude);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return null;
+  }
+  return {
+    lat,
+    lng,
+    city:
+      typeof data.city === 'string' && data.city.trim()
+        ? data.city.trim()
+        : 'Your Area',
+    region: typeof data.region === 'string' ? data.region.trim() : '',
+    country: typeof data.country === 'string' ? data.country.trim() : '',
+    source: 'ip',
+  };
+}
+
+app.get('/api/geolocate-ip', async (req: Request, res: Response) => {
+  const clientIp = extractClientPublicIp(req);
+  const cacheKey = clientIp ?? 'default';
+  const now = Date.now();
+  const cached = ipGeoCache.get(cacheKey);
+  if (cached && now - cached.fetchedAt < IP_GEO_CACHE_TTL_MS) {
+    res.setHeader('Cache-Control', 'private, max-age=180');
+    res.json(cached.payload);
+    return;
+  }
+
+  let location: ApproximateLocationPayload | null = null;
+  try {
+    location = await fetchIpLocationFromIpWhoIs(clientIp);
+  } catch {
+    location = null;
+  }
+
+  if (!location) {
+    try {
+      location = await fetchIpLocationFromGeoJs(clientIp);
+    } catch {
+      location = null;
+    }
+  }
+
+  if (!location) {
+    res.status(503).json({
+      code: 'IP_GEO_UNAVAILABLE',
+      message:
+        'Could not estimate your approximate network location right now. Please search for your city above.',
+    });
+    return;
+  }
+
+  if (ipGeoCache.size >= IP_GEO_CACHE_MAX) {
+    const oldestKey = ipGeoCache.keys().next().value;
+    if (oldestKey) {
+      ipGeoCache.delete(oldestKey);
+    }
+  }
+  ipGeoCache.set(cacheKey, { payload: location, fetchedAt: now });
+
+  res.setHeader('Cache-Control', 'private, max-age=180');
+  res.json(location);
 });
 
 async function startServer() {
