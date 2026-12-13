@@ -119,7 +119,7 @@ This repository includes a ready-to-use `render.yaml` Blueprint so you can deplo
 1. In [Render](https://render.com), click **New → Web Service** and select your GitHub repository.
 2. Configure:
    - **Runtime:** `Node`
-   - **Build Command:** `npm install --include=dev && npm run build`
+   - **Build Command:** `npm install --include=dev --legacy-peer-deps && npm run build`
    - **Start Command:** `npx tsx server.ts`
    - **Health Check Path:** `/api/health`
    - **Instance Type:** `Free`
