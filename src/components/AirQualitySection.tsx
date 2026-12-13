@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  ImageDown,
   Maximize2,
   Minimize2,
   RotateCw,
+  Share2,
 } from 'lucide-react';
 import {
   AIR_QUALITY_LEVELS,
@@ -15,6 +19,7 @@ import {
 } from '../data/airQualityLevels';
 import type { AirQualityData } from '../services/weatherApi';
 import type { AqiLoadStatus } from './AirQualitySummaryCard';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface AirQualitySectionProps {
   city: string;
@@ -28,6 +33,9 @@ interface AirQualitySectionProps {
   status: AqiLoadStatus;
   errorMessage: string | null;
   onRetry: () => void;
+  onShareLink?: () => Promise<boolean> | boolean | void;
+  onExportCard?: () => void;
+  onOpenCompare?: () => void;
 }
 
 type AqiMapZoom = 11 | 7;
@@ -48,12 +56,39 @@ export function AirQualitySection({
   status,
   errorMessage,
   onRetry,
+  onShareLink,
+  onExportCard,
+  onOpenCompare,
 }: AirQualitySectionProps) {
   const [isGuideExpanded, setIsGuideExpanded] = useState<boolean>(false);
   const [mapZoom, setMapZoom] = useState<AqiMapZoom>(11);
   const [isMapFullscreen, setIsMapFullscreen] = useState<boolean>(false);
+  const [linkCopied, setLinkCopied] = useState<boolean>(false);
 
   const hourlyScrollRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  async function handleShareClick() {
+    if (!onShareLink) return;
+    const ok = await onShareLink();
+    if (ok !== false) {
+      setLinkCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setLinkCopied(false);
+      }, 2200);
+    }
+  }
 
   useEffect(() => {
     if (!isMapFullscreen) {
@@ -144,20 +179,55 @@ export function AirQualitySection({
           </p>
         </div>
 
-        <button
-          type="button"
-          className="aqi-guide-toggle"
-          aria-expanded={isGuideExpanded}
-          aria-controls="aqi-level-guide-panel"
-          onClick={() => setIsGuideExpanded((open) => !open)}
-        >
-          <span>{isGuideExpanded ? 'Hide AQI Guide' : 'AQI Level Guide'}</span>
-          {isGuideExpanded ? (
-            <ChevronUp size={16} aria-hidden="true" />
-          ) : (
-            <ChevronDown size={16} aria-hidden="true" />
+        <div className="aqi-header-actions">
+          {onShareLink && (
+            <button
+              type="button"
+              className={
+                linkCopied
+                  ? 'inline-action-btn inline-action-btn--copied'
+                  : 'inline-action-btn'
+              }
+              onClick={() => void handleShareClick()}
+              aria-label={`Copy shareable air quality link for ${city}`}
+              title={`Copy shareable air quality link for ${city}`}
+            >
+              {linkCopied ? (
+                <Check size={14} aria-hidden="true" />
+              ) : (
+                <Share2 size={14} aria-hidden="true" />
+              )}
+              <span>{linkCopied ? 'Link Copied' : 'Share'}</span>
+            </button>
           )}
-        </button>
+          {data && onExportCard && (
+            <button
+              type="button"
+              className="inline-action-btn"
+              onClick={onExportCard}
+              aria-label={`Export PNG air quality card for ${city}`}
+              title="Preview and download a shareable PNG air quality card"
+            >
+              <ImageDown size={14} aria-hidden="true" />
+              <span>Export Card</span>
+            </button>
+          )}
+          <PWAInstallButton />
+          <button
+            type="button"
+            className="aqi-guide-toggle"
+            aria-expanded={isGuideExpanded}
+            aria-controls="aqi-level-guide-panel"
+            onClick={() => setIsGuideExpanded((open) => !open)}
+          >
+            <span>{isGuideExpanded ? 'Hide AQI Guide' : 'AQI Level Guide'}</span>
+            {isGuideExpanded ? (
+              <ChevronUp size={16} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={16} aria-hidden="true" />
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Main Air Quality Card */}
@@ -274,23 +344,45 @@ export function AirQualitySection({
 
             <hr className="current-divider" />
 
-            {/* Pollutant Concentrations & UV Index */}
-            <div
-              className="aqi-pollutants-grid"
-              aria-label="Pollutant concentrations and UV index"
-            >
-              {pollutantMetrics.map((metric) => (
-                <div key={metric.id} className="metric-item">
-                  <span className="metric-label">{metric.label}</span>
-                  <span className="metric-value">
-                    {metric.value !== null
-                      ? metric.unit
-                        ? `${metric.value} ${metric.unit}`
-                        : String(metric.value)
-                      : '—'}
-                  </span>
+            {/* Pollutant Concentrations, UV Index & Compare Cities Launch */}
+            <div className="metrics-with-action metrics-with-action--aqi">
+              <div
+                className="aqi-pollutants-grid"
+                aria-label="Pollutant concentrations and UV index"
+              >
+                {pollutantMetrics.map((metric) => (
+                  <div key={metric.id} className="metric-item">
+                    <span className="metric-label">{metric.label}</span>
+                    <span className="metric-value">
+                      {metric.value !== null
+                        ? metric.unit
+                          ? `${metric.value} ${metric.unit}`
+                          : String(metric.value)
+                        : '—'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {onOpenCompare && (
+                <div className="metrics-action-slot">
+                  <button
+                    type="button"
+                    className="card-compare-launch-btn"
+                    onClick={onOpenCompare}
+                    aria-label="Open Multi-City Comparison view"
+                    title="Compare weather and air quality across multiple cities"
+                  >
+                    <ArrowLeftRight size={15} aria-hidden="true" />
+                    <span>Compare Cities</span>
+                    <ChevronRight
+                      size={14}
+                      className="card-compare-chevron"
+                      aria-hidden="true"
+                    />
+                  </button>
                 </div>
-              ))}
+              )}
             </div>
 
             {/* 24-Hour AQI Forecast Strip */}

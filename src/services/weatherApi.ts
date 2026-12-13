@@ -1,4 +1,13 @@
 import type { CityWeather } from '../data/sampleWeather';
+import type {
+  RoutePlaceSuggestion,
+  RoutePlanData,
+  RouteTravelMode,
+} from '../data/routeWeather';
+import type {
+  MultiCityComparisonResponse,
+  PinnedCompareCity,
+} from '../data/multiCityCompare';
 
 export type WeatherApiErrorCode =
   | 'EMPTY_QUERY'
@@ -118,7 +127,8 @@ export async function fetchLiveWeatherByCoords(
   lat: number,
   lng: number,
   fallbackCity?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  extraLabels?: { region?: string; country?: string }
 ): Promise<CityWeather> {
   try {
     const params = new URLSearchParams({
@@ -127,6 +137,12 @@ export async function fetchLiveWeatherByCoords(
     });
     if (fallbackCity) {
       params.set('city', fallbackCity);
+    }
+    if (extraLabels?.region) {
+      params.set('region', extraLabels.region);
+    }
+    if (extraLabels?.country) {
+      params.set('country', extraLabels.country);
     }
     const response = await fetch(`/api/weather/by-coords?${params.toString()}`, {
       signal,
@@ -146,10 +162,58 @@ export async function fetchLiveWeatherByCoords(
   }
 }
 
+export type WeatherOverlayMode =
+  | 'live-radar'
+  | 'global-rain'
+  | 'clouds'
+  | 'temp';
+
+export type MapLabelTheme = 'light' | 'dark';
+
+export interface RadarTimelinePoint {
+  path: string;
+  time: number;
+}
+
 export interface RadarFrame {
   path: string;
   time: number;
   maxNativeZoom: number;
+  frames: RadarTimelinePoint[];
+}
+
+export const NASA_LAYER_MAX_NATIVE_ZOOM = 6;
+
+export function getWeatherOverlayMaxNativeZoom(
+  mode: WeatherOverlayMode,
+  radarMaxNativeZoom = 7
+): number {
+  return mode === 'live-radar' ? radarMaxNativeZoom : NASA_LAYER_MAX_NATIVE_ZOOM;
+}
+
+export function getWeatherOverlayTileUrl(
+  mode: WeatherOverlayMode,
+  z: number,
+  x: number,
+  y: number,
+  radarPath?: string
+): string | null {
+  if (mode === 'live-radar') {
+    if (!radarPath) {
+      return null;
+    }
+    return `/api/radar/tile/${z}/${x}/${y}?path=${encodeURIComponent(radarPath)}`;
+  }
+  return `/api/weather-layer/tile/${mode}/${z}/${x}/${y}`;
+}
+
+export function getMapLabelTileUrl(
+  theme: MapLabelTheme,
+  z: number,
+  x: number,
+  y: number
+): string {
+  return `/api/map-labels/tile/${theme}/${z}/${x}/${y}`;
 }
 
 export async function fetchLatestRadarFrame(
@@ -178,10 +242,22 @@ export async function fetchLatestRadarFrame(
     throw new Error('Received an incomplete radar frame response.');
   }
 
+  const rawFrames = Array.isArray(payload.frames) ? payload.frames : [];
+  const frames: RadarTimelinePoint[] = rawFrames.filter(
+    (item): item is RadarTimelinePoint =>
+      Boolean(item) &&
+      typeof item.path === 'string' &&
+      typeof item.time === 'number'
+  );
+
   return {
     path: payload.path,
     time: payload.time,
     maxNativeZoom: payload.maxNativeZoom,
+    frames:
+      frames.length > 0
+        ? frames
+        : [{ path: payload.path, time: payload.time }],
   };
 }
 
@@ -329,4 +405,183 @@ export async function fetchApproximateLocation(
     source: 'ip',
   };
 }
+
+export interface RouteEndpointInput {
+  query?: string;
+  name?: string;
+  region?: string;
+  country?: string;
+  lat?: number;
+  lng?: number;
+}
+
+export async function searchRoutePlaces(
+  query: string,
+  signal?: AbortSignal
+): Promise<RoutePlaceSuggestion[]> {
+  const trimmed = query.trim();
+  if (trimmed.length < 2) {
+    return [];
+  }
+
+  const response = await fetch(
+    `/api/route/geocode?q=${encodeURIComponent(trimmed)}`,
+    { signal }
+  );
+
+  if (!response.ok) {
+    return [];
+  }
+
+  const payload = (await response.json()) as {
+    results?: RoutePlaceSuggestion[];
+  };
+
+  return Array.isArray(payload.results) ? payload.results : [];
+}
+
+export async function reverseGeocodeRoutePoint(
+  lat: number,
+  lng: number,
+  signal?: AbortSignal
+): Promise<RoutePlaceSuggestion | null> {
+  try {
+    const params = new URLSearchParams({
+      lat: String(lat),
+      lng: String(lng),
+    });
+    const response = await fetch(
+      `/api/route/reverse-geocode?${params.toString()}`,
+      { signal }
+    );
+    if (!response.ok) {
+      return null;
+    }
+    const payload = (await response.json()) as {
+      place?: RoutePlaceSuggestion;
+    };
+    if (
+      payload.place &&
+      typeof payload.place.name === 'string' &&
+      typeof payload.place.lat === 'number' &&
+      typeof payload.place.lng === 'number'
+    ) {
+      return payload.place;
+    }
+    return null;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    return null;
+  }
+}
+
+export async function fetchRouteWeatherPlan(
+  params: {
+    origin: RouteEndpointInput;
+    destination: RouteEndpointInput;
+    mode: RouteTravelMode;
+  },
+  signal?: AbortSignal
+): Promise<RoutePlanData> {
+  let response: Response;
+  try {
+    response = await fetch('/api/route/plan', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(params),
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new Error(
+      'Could not reach the route planner server. Check your internet connection and retry.'
+    );
+  }
+
+  let payload: Record<string, unknown> | null = null;
+  try {
+    payload = (await response.json()) as Record<string, unknown>;
+  } catch {
+    payload = null;
+  }
+
+  if (!response.ok) {
+    const message =
+      typeof payload?.message === 'string' && payload.message.trim()
+        ? payload.message
+        : 'Unable to calculate route weather right now. Please retry.';
+    throw new Error(message);
+  }
+
+  if (
+    !payload ||
+    !Array.isArray(payload.geometry) ||
+    !Array.isArray(payload.checkpoints) ||
+    payload.checkpoints.length === 0
+  ) {
+    throw new Error('Received an incomplete route weather response.');
+  }
+
+  return payload as unknown as RoutePlanData;
+}
+
+export async function fetchMultiCityComparison(
+  cities: PinnedCompareCity[],
+  signal?: AbortSignal
+): Promise<MultiCityComparisonResponse> {
+  if (cities.length === 0) {
+    return {
+      cities: [],
+      fetchedAtUtc: new Date().toISOString(),
+    };
+  }
+
+  let response: Response;
+  try {
+    response = await fetch('/api/compare/weather', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ cities }),
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new Error(
+      'Could not reach the comparison server. Check your internet connection and retry.'
+    );
+  }
+
+  let payload: Record<string, unknown> | null = null;
+  try {
+    payload = (await response.json()) as Record<string, unknown>;
+  } catch {
+    payload = null;
+  }
+
+  if (!response.ok) {
+    const message =
+      typeof payload?.message === 'string' && payload.message.trim()
+        ? payload.message
+        : 'Unable to load multi-city comparison data right now. Please retry.';
+    throw new Error(message);
+  }
+
+  if (!payload || !Array.isArray(payload.cities)) {
+    throw new Error('Received an incomplete comparison response.');
+  }
+
+  return payload as unknown as MultiCityComparisonResponse;
+}
+
+
 

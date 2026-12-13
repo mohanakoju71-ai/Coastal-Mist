@@ -71,6 +71,9 @@ export interface CityWeather {
   };
   sunrise: string;
   sunset: string;
+  timeZoneId?: string;
+  utcOffsetSeconds?: number;
+  fetchedAtUtc?: string;
   source?: 'live' | 'sample';
   alert?: WeatherAlert;
   hourly?: HourlyForecastPoint[];

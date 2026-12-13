@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="cm-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b7285" />
+      <stop offset="100%" stop-color="#084c5c" />
+    </linearGradient>
+    <linearGradient id="cm-sun" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fde047" />
+      <stop offset="100%" stop-color="#f59e0b" />
+    </linearGradient>
+    <linearGradient id="cm-cloud" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#e0f2fe" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#cm-bg)" />
+  <circle cx="322" cy="186" r="76" fill="url(#cm-sun)" />
+  <path
+    d="M168 356h186c43.1 0 78-34.9 78-78 0-40.4-30.8-73.7-70.1-77.6C348.7 159.1 310.1 130 264 130c-56.3 0-102 45.7-102 102 0 4.3.3 8.5.8 12.6C125.9 250.3 98 282.3 98 320c0 19.9 16.1 36 36 36h34z"
+    fill="url(#cm-cloud)"
+  />
+  <rect x="136" y="382" width="160" height="16" rx="8" fill="#bae6fd" opacity="0.82" />
+  <rect x="216" y="410" width="160" height="14" rx="7" fill="#7dd3fc" opacity="0.6" />
+</svg>
