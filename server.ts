@@ -905,7 +905,16 @@ async function fetchOpenMeteoFullWeatherForCoords(
 }
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json());
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({
+    status: 'ok',
+    service: 'coastal-mist-weather',
+    timestamp: new Date().toISOString(),
+  });
+});
 
 app.get('/api/maps-config', (_req: Request, res: Response) => {
   const apiKey = getMapsApiKey();

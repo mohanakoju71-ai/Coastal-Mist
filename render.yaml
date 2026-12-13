@@ -1,0 +1,20 @@
+# Render Blueprint for Coastal Mist Weather
+# Deploy via Render Dashboard -> New -> Blueprint, or use these exact commands
+# in Render Dashboard -> New -> Web Service.
+services:
+  - type: web
+    name: coastal-mist-weather
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npx tsx server.ts
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22.14.0
+      # Optional keys (add later in Render Dashboard -> Environment if desired):
+      # - GOOGLE_MAPS_API_KEY
+      # - VITE_GOOGLE_MAPS_API_KEY
+      # - WAQI_API_TOKEN
