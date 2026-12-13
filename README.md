@@ -106,30 +106,6 @@ NODE_ENV=production npm start
 
 ---
 
-## Deploying to Render (Free)
-
-This repository includes a ready-to-use `render.yaml` Blueprint so you can deploy straight from GitHub with zero API keys required:
-
-### Option A — 1-Click Blueprint Deploy
-1. Push this repository to GitHub.
-2. In [Render](https://render.com), click **New → Blueprint**, connect your GitHub repo, and click **Apply**.
-3. Render automatically provisions the free Node Web Service, runs the build, verifies `/api/health`, and publishes your live `https://<your-app>.onrender.com` URL.
-
-### Option B — Manual Web Service Setup
-1. In [Render](https://render.com), click **New → Web Service** and select your GitHub repository.
-2. Configure:
-   - **Runtime:** `Node`
-   - **Build Command:** `npm install --include=dev --legacy-peer-deps && npm run build`
-   - **Start Command:** `npx tsx server.ts`
-   - **Health Check Path:** `/api/health`
-   - **Instance Type:** `Free`
-3. Under **Environment Variables**, add:
-   - `NODE_ENV` = `production`
-   - `NODE_VERSION` = `22.14.0`
-   - *(Optional)* `GOOGLE_MAPS_API_KEY`, `VITE_GOOGLE_MAPS_API_KEY`, `WAQI_API_TOKEN`
-
----
-
 ## Backend API Endpoints
 
 All external requests are proxied through Express in `server.ts` with input validation, timeouts, and bounded caching:
